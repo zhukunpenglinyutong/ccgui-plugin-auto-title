@@ -1,5 +1,5 @@
 /**
- * 核心命名引擎：usage://updated（一轮结束）→ 防抖 → 读会话快照 →
+ * 核心命名引擎：usage://done（一轮结束）→ 防抖 → 读会话快照 →
  * CLI 模型评估 keep/rename → 按引擎写入标题通道。
  *
  * 通道：codex 写 session_index.jsonl（宿主 codex_titles::sync 同步）；
@@ -11,7 +11,7 @@
 import type { PluginContext } from "./ccgui-plugin";
 import { BACKEND_DEFAULT_MODEL, runBackend, type BackendId } from "./backends";
 import { runHelper, type ApplyResult, type Snapshot } from "./helper";
-import { buildPrompt, parseCandidate } from "./prompt";
+import { buildPrompt, parseCandidate, validateTitle } from "./prompt";
 
 /** 与 oil-codex-title 一致的确定性跳过集：寒暄不构成命名证据。 */
 const TRIVIAL: Record<string, true> = {
@@ -19,15 +19,17 @@ const TRIVIAL: Record<string, true> = {
   谢谢: true, 好的: true, 好: true, ok: true, 收到: true, 继续: true, 嗯: true,
 };
 
-const SUPPORTED_ENGINES: Record<string, true> = { codex: true, omp: true, pi: true, claude: true };
+const SUPPORTED_ENGINES = new Set(["codex", "omp", "pi", "claude"]);
 
 export interface SessionState {
   engine: string;
   title: string;
   reason: string;
   pinned: boolean;
-  /** 上次命名时看到的消息条数；只有新消息才重新评估。 */
-  lastCount: number;
+  /** 旧版记录只有 lastCount，迁移后第一次看到新快照时再评估。 */
+  fingerprint?: string;
+  /** 模型仅保留了首条消息等派生标题，插件尚未写过标题。 */
+  keptOnly?: boolean;
   at: number;
 }
 
@@ -67,19 +69,32 @@ export class Namer {
   /** 内部变更通知（状态栏/设置页刷新用），不是宿主事件总线话题。 */
   private listeners = new Set<() => void>();
   private timers = new Map<string, number>();
-  private queue: Promise<void> = Promise.resolve();
+  private queue: Promise<void>;
+  private disposed = false;
 
-  constructor(private ctx: PluginContext) {}
+  constructor(private ctx: PluginContext) {
+    // 排在所有任务之前，防止首个事件跑在暂停状态和手改记录恢复之前。
+    this.queue = this.init().catch((error) => {
+      this.paused = true;
+      this.fail(error, "", "");
+    });
+  }
 
-  async init(): Promise<void> {
+  private async init(): Promise<void> {
     this.paused = (await this.ctx.storage.get<boolean>(PAUSED_KEY)) ?? false;
     const stored = (await this.ctx.storage.get<Record<string, SessionState>>(NAMED_KEY)) ?? {};
     // v0.1.0 → v0.2.0 迁移：裸 sessionId 键补 codex 前缀。
     this.named = Object.fromEntries(
-      Object.entries(stored).map(([key, value]) =>
-        key.includes("/") ? [key, value] : [`codex/${key}`, { ...value, engine: "codex" }],
-      ),
+      Object.entries(stored).map(([key, value]) => {
+        const state = key.includes("/") ? value : { ...value, engine: "codex" };
+        // v0.7.1 首次 keep 也登记了首句。只有通过格式校验的标题才可能是插件写入的。
+        if (!state.pinned && !state.fingerprint && !validateTitle(state.title)) {
+          state.keptOnly = true;
+        }
+        return [key.includes("/") ? key : `codex/${key}`, state];
+      }),
     );
+    this.notify();
   }
 
   subscribe(cb: () => void): () => void {
@@ -132,35 +147,46 @@ export class Namer {
     this.notify();
   }
 
-  /** usage://updated 回调：按会话防抖合并一轮内的多条 usage 事件。 */
-  onUsage(data: unknown): void {
+  /** 只看结束事件信封；正常结束时 data.usage 也可能为空。 */
+  onUsage(data: unknown, delay: number): void {
     const event = data as { engine?: string; sessionId?: string | null };
-    if (!event?.engine || !SUPPORTED_ENGINES[event.engine] || !event.sessionId) return;
+    if (!event?.engine || !SUPPORTED_ENGINES.has(event.engine) || !event.sessionId) return;
     const { engine, sessionId: sid } = event;
     this.lastActive = { engine, sid };
+    this.schedule(engine, sid, delay, true);
+  }
+
+  private schedule(engine: string, sid: string, delay: number, canRetry: boolean): void {
+    if (this.disposed || this.paused) return;
     const timerKey = `${engine}/${sid}`;
     clearTimeout(this.timers.get(timerKey));
-    // 8s 防抖：等这一轮的 usage 事件都到齐，也避免打断仍在进行的对话。
     this.timers.set(
       timerKey,
       window.setTimeout(() => {
         this.timers.delete(timerKey);
-        this.enqueue(engine, sid);
-      }, 8_000),
+        this.enqueue(engine, sid, false, canRetry);
+      }, delay),
     );
   }
 
   /** 串行队列：一次只跑一个命名（CLI 调用是重资源），晚到的任务排队。
-   *  force（命令/设置页手动触发）绕过 lastCount 与 updateExisting 闸门，
+   *  force（命令/设置页手动触发）绕过快照去重与 updateExisting 闸门，
    *  但不动固定标题的会话。 */
-  enqueue(engine: string, sid: string, force = false): void {
+  enqueue(engine: string, sid: string, force = false, canRetry = false): void {
+    if (this.ctx.host.isWeb || !SUPPORTED_ENGINES.has(engine) || !sid) return;
+    if (force) {
+      const key = `${engine}/${sid}`;
+      clearTimeout(this.timers.get(key));
+      this.timers.delete(key);
+    }
     this.queue = this.queue.then(async () => {
+      if (this.disposed || this.paused) return;
       this.busy = true;
       this.notify();
       try {
-        await this.nameSession(engine, sid, force);
+        await this.nameSession(engine, sid, force, canRetry);
       } catch (error) {
-        this.fail(error, engine, sid);
+        if (!this.disposed) this.fail(error, engine, sid);
       } finally {
         this.busy = false;
         this.notify();
@@ -188,28 +214,37 @@ export class Namer {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.listeners.clear();
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
   }
 
-  private async nameSession(engine: string, sid: string, force: boolean): Promise<void> {
+  private async nameSession(engine: string, sid: string, force: boolean, canRetry: boolean): Promise<void> {
     const config = await this.config();
-    if (!config.enabled || this.paused) return;
+    if (!config.enabled || this.paused || this.disposed) return;
     const key = `${engine}/${sid}`;
     const known = this.named[key];
     if (known?.pinned) return;
 
     const snap = await runHelper<Snapshot>(this.ctx.bridge.invoke, ["snapshot", engine, sid]);
-    if (!snap.found || snap.turns.length === 0) return;
+    if (this.disposed || this.paused || snap.protected) return;
+    // done 和宿主扫描并发。新会话还没有转录或待更新的数据库行时，
+    // 只补读一次，不占用串行队列，也不重复请求模型。
+    if (!snap.found || snap.turns.length === 0 || (engine !== "codex" && !snap.indexed)) {
+      if (canRetry && !this.timers.has(key)) this.schedule(engine, sid, 4_000, false);
+      return;
+    }
+    const { fingerprint } = snap;
     // 已有 custom_title 但不是我们命名的（named 里查不到）= 用户手动改的，不覆盖。
-    if (!known && snap.custom_name) return;
+    if ((!known || known.keptOnly) && snap.custom_name) return;
     // 我们命名之后 custom_title 又变了 = 用户后来手动改过，让位并固定。
     if (known && snap.custom_name && snap.custom_name !== known.title) {
       await this.saveNamed(key, {
         ...known,
         title: snap.custom_name,
         pinned: true,
-        lastCount: snap.turns.length,
+        fingerprint,
         at: Date.now(),
       });
       return;
@@ -217,19 +252,20 @@ export class Namer {
     // 我们写过标题、但 custom_title 没了且显示名已不是我们的标题
     // = 宿主会话行被删除重建（omp 删除后重载会丢 custom_title）。直接补写
     // 登记表里的标题，不问模型——否则 currentTitle 带着旧标题，模型判 keep，
-    // keep 路径不写库，标题永久丢失。须在 lastCount 闸门之前：没有新消息
+    // keep 路径不写库，标题永久丢失。须在快照去重之前：没有新消息
     // 也要修复。codex 走文件通道不写 custom_title，排除。
-    if (engine !== "codex" && known && !snap.custom_name && snap.current_name !== known.title) {
+    if (engine !== "codex" && known && !known.keptOnly && !snap.custom_name && snap.current_name !== known.title) {
       const healed = await runHelper<ApplyResult>(this.ctx.bridge.invoke, [
         "apply",
         engine,
         sid,
         known.title,
       ]);
+      if (this.disposed || healed.protected) return;
       if (!healed.ok || healed.rows === 0) {
         throw new Error(`补写标题失败: ${healed.error ?? "session row missing"}`);
       }
-      await this.saveNamed(key, { ...known, lastCount: snap.turns.length, at: Date.now() });
+      await this.saveNamed(key, { ...known, fingerprint, at: Date.now() });
       this.setDone("healed", known.title);
       // 写库绕过了宿主（helper 直写 sqlite），主动请宿主刷新会话目录，
       // 否则补写的标题要等手动同步/重启才显示。
@@ -238,14 +274,14 @@ export class Namer {
     }
     // 关闭「跟随话题演进」时已知会话到此为止；上面的自愈补写不调模型、
     // 零 token，不受此开关影响。
-    if (known && !force && !config.updateExisting) return;
-    if (known && !force && known.lastCount >= snap.turns.length) return;
+    if (known && !force && !known.keptOnly && !config.updateExisting) return;
+    if (known && !force && known.fingerprint === fingerprint) return;
     const userTexts = snap.turns.filter((t) => t.role === "user").map((t) => t.text.trim());
     if (userTexts.length === 0 || userTexts.every((t) => TRIVIAL[t.toLowerCase()])) return;
 
     const leaf = snap.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
     const projectHint = /^[\w .-]{1,64}$/.test(leaf) ? leaf : "";
-    const currentTitle = known?.title ?? snap.current_name ?? userTexts[0]?.slice(0, 40) ?? null;
+    const currentTitle = (!known?.keptOnly ? known?.title : null) ?? snap.current_name ?? userTexts[0]?.slice(0, 40) ?? null;
     const conflicting = [
       ...new Set([
         ...Object.values(this.named).map((s) => s.title),
@@ -265,46 +301,52 @@ export class Namer {
         conflicting_titles: conflicting,
       }),
     );
+    if (this.disposed || this.paused) return;
     const candidate = parseCandidate(raw);
     if (!candidate) throw new Error("命名模型未返回合法 JSON");
     this.clearError();
     if (candidate.action === "keep") {
-      // keep 也推进 lastCount：同一批消息不重复问模型。
+      // keep 也去重，但首次保留派生标题不算已经写入。
       if (known) {
-        await this.saveNamed(key, { ...known, lastCount: snap.turns.length, at: Date.now() });
+        await this.saveNamed(key, { ...known, fingerprint, at: Date.now() });
       } else if (currentTitle) {
         await this.saveNamed(key, {
           engine,
           title: currentTitle,
           reason: candidate.reason,
           pinned: false,
-          lastCount: snap.turns.length,
+          keptOnly: true,
+          fingerprint,
           at: Date.now(),
         });
       }
       this.setDone("kept", "");
       return;
     }
+    // 与助手写入时的空白归一化一致，下一轮才能认出自己写入的标题。
+    const title = candidate.title.replace(/\s+/gu, " ");
     const applied = await runHelper<ApplyResult>(this.ctx.bridge.invoke, [
       "apply",
       engine,
       sid,
-      candidate.title,
+      title,
+      snap.custom_name ?? "",
     ]);
-        // rows=0 = 会话行还没进 app.db（新会话未落库），ok 照样为 true；
+    if (this.disposed || applied.protected) return;
+    // rows=0 = 会话行还没进 app.db（新会话未落库），ok 照样为 true；
     // 不抛错就会把登记表写下而标题永远落空。codex 走文件通道 rows 恒 0，排除。
     if (!applied.ok || (engine !== "codex" && applied.rows === 0)) {
       throw new Error(`写入标题失败: ${applied.error ?? "session row missing"}`);
     }
     await this.saveNamed(key, {
       engine,
-      title: candidate.title,
+      title,
       reason: candidate.reason,
       pinned: false,
-      lastCount: snap.turns.length,
+      fingerprint,
       at: Date.now(),
     });
-    this.setDone("renamed", candidate.title);
+    this.setDone("renamed", title);
     // 同上：直写 sqlite / 转录行后请宿主刷新，侧栏立即显示新标题。
     await this.ctx.sessions.refresh();
   }

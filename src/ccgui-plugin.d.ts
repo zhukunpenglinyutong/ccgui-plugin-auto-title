@@ -185,7 +185,8 @@ export interface PluginContext {
     delete(key: string): Promise<void>;
   };
   events: {
-    /** 事件总线（权限 events）。宿主话题示例：`usage://updated`、
+    /** 事件总线（权限 events）。宿主话题示例：`usage://done`（SDK 0.3.8 起，
+     *  引擎回合结束，含 engine / sessionId，data.usage 可为空）、`usage://updated`、
      *  `composer://draft`（payload { text }，草稿变化/清空/会话切换均发射）。 */
     on(topic: string, cb: (data: unknown) => void): Disposer;
     emit(topic: string, data: unknown): void;

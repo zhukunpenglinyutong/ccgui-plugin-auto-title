@@ -12,10 +12,14 @@ import { makeSettingsSection, makeStatusChip } from "./ui";
 const activate: PluginActivate = (ctx) => {
   const t = copy(ctx.host.locale);
   const namer = new Namer(ctx);
-  // init 从 storage 恢复 paused/named；完成前的 usage 事件只会进入防抖队列。
-  void namer.init();
-
-  ctx.events.on("usage://updated", (data) => namer.onUsage(data));
+  // Codex / Claude 可以只发 done，Pi / OMP 的 usage 则可能在工具调用前到达。
+  // 支持范围里仅 SDK 0.3.7 没有 done，保留它原有的 8 秒静默等待。
+  if (!ctx.host.isWeb) {
+    const legacy = ctx.host.sdkVersion === "0.3.7";
+    ctx.events.on(legacy ? "usage://updated" : "usage://done", (data) =>
+      namer.onUsage(data, legacy ? 8_000 : 1_000),
+    );
+  }
 
   ctx.ui.registerStatusBarItem({
     component: makeStatusChip(ctx, namer, t),
@@ -42,7 +46,7 @@ const activate: PluginActivate = (ctx) => {
     },
   });
 
-  // 侧栏会话右键菜单：force 重新命名（绕过 lastCount/updateExisting 闸门；
+  // 侧栏会话右键菜单：force 重新命名（绕过快照去重和只命名一次的限制；
   // 固定与用户手改标题的会话仍在 nameSession 内部让位）。
   ctx.ui.registerSessionMenuItem({
     key: "rename",

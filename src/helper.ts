@@ -4,7 +4,7 @@
  *
  * 子命令：
  *   snapshot <engine> <sessionId>        → 最近对话 + 当前显示标题 + 同引擎冲突标题
- *   apply    <engine> <sessionId> <title> → 按引擎写入标题
+ *   apply    <engine> <sessionId> <title> [expected] → 显式标题未变时写入
  *
  * 引擎通道（与宿主 src-tauri/src/history 一一对应）：
  *   codex      rollout 在 $CODEX_HOME/sessions/**，标题写 session_index.jsonl
@@ -15,10 +15,11 @@
  *   claude     转录在 $CLAUDE_CONFIG_DIR/projects/**，无引擎侧标题通道，
  *              只写 app.db custom_title。
  *
- * 快照里的当前标题/冲突标题统一读 app.db（显示事实源），避免各引擎格式漂移。
+ * 当前标题/冲突标题读 app.db。Codex 还需区分原生手动名称与自动生成的标题。
  */
 export const HELPER_SCRIPT = String.raw`
 import glob
+import hashlib
 import io
 import json
 import os
@@ -26,6 +27,7 @@ import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 # Windows 终端默认代码页为 cp936(GBK)，列印 Emoji/数学减号等字符会抛
 # UnicodeEncodeError；此处把 stdout/stderr 强制为 UTF-8。
@@ -160,7 +162,7 @@ def db_names(engine, sid):
     """当前显示标题 / 用户手改标题（custom_title）/ 同引擎其他标题。
     区分 custom 与派生：派生标题（首条消息）可以被自动命名覆盖，
     custom_title 是用户或我们写下的，未知会话上存在即视为用户手改。"""
-    display, custom, others = None, None, []
+    display, custom, others, indexed = None, None, [], False
     try:
         # 不用 mode=ro：WAL 库带热日志时只读连接无法做恢复，直接 CANTOPEN。
         # 普通连接只 SELECT，与宿主并发读写在 WAL 下安全共存。
@@ -175,13 +177,56 @@ def db_names(engine, sid):
         for row_id, title, custom_title in rows:
             name = custom_title or title
             if row_id == sid:
+                indexed = True
                 display = name
                 custom = custom_title
             elif name:
                 others.append(name)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as error:
+        raise RuntimeError("cannot check host session titles: " + str(error)) from error
+    return display, custom, others[-100:], indexed
+
+
+def codex_name(sid):
+    """与宿主 codex_titles 一致：显式 name 优先于旧索引。自动生成的 title 不算手改。"""
+    root = Path(os.environ.get("CODEX_HOME") or home(".codex"))
+    versions = [(int(p.stem[6:]), p) for p in root.glob("state_*.sqlite")
+                if p.stem[6:].isdigit()]
+    if versions:
+        path = max(versions)[1].absolute()
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)
+        try:
+            fields = {r[1] for r in conn.execute("PRAGMA table_info(threads)")}
+            if {"id", "name"} <= fields:
+                row = conn.execute("SELECT name FROM threads WHERE id=?", (sid,)).fetchone()
+                if row and row[0] and row[0].strip():
+                    return row[0], True
+        finally:
+            conn.close()
+    latest = None
+    try:
+        with (root / "session_index.jsonl").open(encoding="utf-8-sig") as stream:
+            for row in iter_json(line for line in stream if sid in line):
+                if isinstance(row, dict) and row.get("id") == sid and row.get("thread_name"):
+                    latest = row["thread_name"]
+    except FileNotFoundError:
         pass
-    return display, custom, others[-100:]
+    return latest, False
+
+
+def print_snapshot(out):
+    # plugin_exec_run 只保留 stdout 的前 64 KiB。ensure_ascii 下每个字符恰好
+    # 一字节。先舍弃其他会话标题，再缩短消息，保留每轮的角色和开头。
+    for limit in (None, PER_MSG, 1000, 500, 250):
+        if limit is not None:
+            out["existing_names"] = []
+            for turn in out["turns"]:
+                turn["text"] = turn["text"][:limit]
+        encoded = json.dumps(out, separators=(",", ":"))
+        if len(encoded) < 64 * 1024:
+            print(encoded)
+            return
+    raise ValueError("snapshot metadata exceeds plugin output limit")
 
 
 def scan_messages(lines, engine):
@@ -226,12 +271,19 @@ def scan_messages(lines, engine):
 
 
 def snapshot(engine, sid):
-    display, custom, others = db_names(engine, sid)
-    out = {"found": False, "cwd": "", "current_name": display, "custom_name": custom,
-           "turns": [], "existing_names": others}
+    display, custom, others, indexed = db_names(engine, sid)
+    if engine == "codex":
+        explicit, native = codex_name(sid)
+        # 本插件只追加索引，永远不能覆盖优先级更高的 threads.name。
+        if native or custom:
+            print(json.dumps({"protected": True}))
+            return
+        custom = explicit
+    out = {"found": False, "indexed": indexed, "cwd": "", "current_name": custom or display,
+           "custom_name": custom, "turns": [], "existing_names": others}
     path = find_file(engine, sid)
     if not path:
-        print(json.dumps(out))
+        print_snapshot(out)
         return
     # omp/pi 的 cwd 在 session 行、claude 在消息行、codex 在 session_meta，都在头部。
     head = read_head(path)
@@ -241,14 +293,16 @@ def snapshot(engine, sid):
             head_cwd = value["cwd"]
             break
     tail_cwd, msgs = scan_messages(read_tail(path), engine)
-    out["cwd"] = head_cwd or tail_cwd
+    out["cwd"] = (head_cwd or tail_cwd)[-1024:]
     indexed = list(enumerate(msgs))
     users = [m for m in indexed if m[1][0] == "user"][-MAX_USER_TURNS:]
     assistants = [m for m in indexed if m[1][0] == "assistant"][-MAX_ASSISTANT_TURNS:]
     window = [m for _, m in sorted(users + assistants)]
     out["turns"] = [{"role": r, "text": t[:PER_MSG]} for r, t in window]
+    # 只记录实际取到的对话内容摘要。标题变化（包括插件自己的写入）不触发下一次评估。
+    out["fingerprint"] = hashlib.sha256(json.dumps(out["turns"]).encode("ascii")).hexdigest()
     out["found"] = bool(msgs)
-    print(json.dumps(out))
+    print_snapshot(out)
 
 
 def rewrite_title_line(path, title):
@@ -280,35 +334,51 @@ def rewrite_title_line(path, title):
         candidate = candidate[:-1]
 
 
-def apply(engine, sid, title):
+def apply(engine, sid, title, expected):
     title = " ".join(title.split())
     if not title or len(title) > 48:
         print(json.dumps({"ok": False}))
         return
     result = {"ok": True, "rows": 0, "file": None}
     if engine == "codex":
+        explicit, native = codex_name(sid)
+        if native or explicit != expected or db_names(engine, sid)[1]:
+            print(json.dumps({"ok": False, "protected": True}))
+            return
         index = os.path.join(os.environ.get("CODEX_HOME") or home(".codex"), "session_index.jsonl")
-        with open(index, "a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"id": sid, "thread_name": title}, ensure_ascii=False) + "\n")
+        row = json.dumps({"id": sid, "thread_name": title}, ensure_ascii=False).encode("utf-8")
+        with open(index, "a+b") as stream:
+            prefix = b""
+            if stream.seek(0, os.SEEK_END):
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b"\n":
+                    prefix = b"\n"
+            stream.write(prefix + row + b"\n")
         result["file"] = True
     else:
-        path = find_file(engine, sid)
-        if engine in ("omp", "pi") and path:
-            result["file"] = rewrite_title_line(path, title)
         try:
             conn = sqlite3.connect(app_db(), timeout=5)
             try:
                 cur = conn.execute(
-                    "UPDATE sessions SET custom_title=?3 WHERE engine=?1 AND session_id=?2",
-                    (engine, sid, title),
+                    "UPDATE sessions SET custom_title=?3 WHERE engine=?1 AND session_id=?2 "
+                    "AND custom_title IS ?4",
+                    (engine, sid, title, expected),
                 )
                 conn.commit()
                 result["rows"] = cur.rowcount
+                if not result["rows"]:
+                    result["protected"] = bool(conn.execute(
+                        "SELECT 1 FROM sessions WHERE engine=? AND session_id=?", (engine, sid)
+                    ).fetchone())
             finally:
                 conn.close()
         except (OSError, sqlite3.Error) as error:
             result["ok"] = False
             result["error"] = str(error)[:200]
+        if result["rows"] and engine in ("omp", "pi"):
+            path = find_file(engine, sid)
+            if path:
+                result["file"] = rewrite_title_line(path, title)
     print(json.dumps(result))
 
 
@@ -320,7 +390,7 @@ def main():
     if cmd == "snapshot":
         snapshot(engine, sid)
     elif cmd == "apply":
-        apply(engine, sid, sys.argv[4])
+        apply(engine, sid, sys.argv[4], (sys.argv[5] or None) if len(sys.argv) > 5 else None)
     else:
         print(json.dumps({"ok": False, "error": "unknown command"}))
 
@@ -329,11 +399,14 @@ main()
 `;
 
 export interface Snapshot {
+  protected?: boolean;
   found: boolean;
+  indexed: boolean;
+  fingerprint: string;
   cwd: string;
   /** 显示标题（custom_title || 派生标题）。 */
   current_name: string | null;
-  /** 用户手改或本插件写入的 custom_title；null = 显示的是派生标题。 */
+  /** 用户手改或本插件写入的 custom_title / Codex 索引名。 */
   custom_name: string | null;
   turns: { role: "user" | "assistant"; text: string }[];
   existing_names: string[];
@@ -341,6 +414,7 @@ export interface Snapshot {
 
 export interface ApplyResult {
   ok: boolean;
+  protected?: boolean;
   rows?: number;
   file?: boolean | null;
   error?: string;

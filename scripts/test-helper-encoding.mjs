@@ -36,13 +36,19 @@ const code = (() => {
       "utf8",
     );
 
+    // 模拟宿主已建表但还没有该会话行。读库故障必须报错，不能当作没有手动标题。
+    const db = join(tmp, "empty-app.db");
+    execFileSync("python3", ["-c",
+      'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("CREATE TABLE sessions(engine, session_id, title, custom_title)")',
+      db,
+    ]);
     const stdout = execFileSync("python3", ["-c", HELPER_SCRIPT, "snapshot", "claude", SID], {
       encoding: "utf8",
       timeout: 30_000,
       env: {
         ...process.env,
         CLAUDE_CONFIG_DIR: tmp,
-        CCGUI_APP_DB: join(tmp, "empty-app.db"),
+        CCGUI_APP_DB: db,
         PYTHONIOENCODING: "cp936",
       },
     });
